@@ -1,0 +1,17 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Work / test outputs & media caches
+work/
+build/
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.mkv
+
+# OS files
+.DS_Store
+Thumbs.db
