@@ -21,6 +21,13 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
+# Netflix documentary subtitle breathing formula defaults (seconds)
+LEAD_IN = 0.08      # Show subtitle 80ms before voice_start (clamped >= 0.0)
+FADE_IN = 0.12      # 120ms crisp fade-in
+LINGER = 0.20       # 200ms full-opacity linger after voice_end
+FADE_OUT = 0.28     # 280ms smooth fade-out (default end = voice_end + 0.48s)
+BREATH_GAP = 0.45   # Clean empty-screen breathing threshold between sentences
+
 
 def _norm_chars(text: str) -> str:
     t = text.replace("\r", "").replace("\n", "")
@@ -134,61 +141,114 @@ def _map_words_to_dual_units(
         item["start"] = round(chapter_start_sec + item["local_start"], 3)
         item["end"] = round(chapter_start_sec + item["local_end"], 3)
 
-    return apply_tail_hold_rules(raw_items, chapter_start_sec, chapter_duration_sec)
+    return apply_subtitle_breathing_rules(raw_items, chapter_start_sec, chapter_duration_sec)
+
+
+def apply_subtitle_breathing_rules(
+    items: list[dict],
+    chapter_start_sec: float,
+    chapter_duration_sec: float,
+    lead_in: float = LEAD_IN,
+    fade_in: float = FADE_IN,
+    linger: float = LINGER,
+    fade_out: float = FADE_OUT,
+    breath_gap: float = BREATH_GAP,
+) -> list[dict]:
+    """Netflix documentary subtitle breathing formula (permanent V2 default).
+
+    Applied strictly within chapter boundaries:
+      1. Entry: sub_start = max(0.0, voice_start - LEAD_IN), fade_in = FADE_IN (0.12s).
+      2. Exit: full-opacity linger for LINGER (0.20s) after voice_end, then smooth
+         fade-out for FADE_OUT (0.28s) -> default sub_end = voice_end + 0.48s.
+      3. Breathing & anti-overlap using gap = next_voice_start - prev_voice_end:
+         - gap >= BREATH_GAP (0.45s): do NOT force-extend; let fade-out finish naturally
+           leaving a clean empty screen before next_sub_start (clamped <= next_sub_start).
+         - gap < BREATH_GAP (0.45s): clamp prev_sub_end <= next_sub_start and scale
+           fade_out proportionally to the remaining tail time so subtitles never overlap.
+    """
+    out = [dict(x) for x in items]
+    n = len(out)
+    default_tail = linger + fade_out  # 0.48s
+
+    # Preserve raw voice boundaries before applying breathing offsets
+    voice_bounds: list[tuple[float, float]] = []
+    for item in out:
+        vs = float(item.get("local_voice_start", item.get("local_start", float(item["start"]) - chapter_start_sec)))
+        ve = float(item.get("local_voice_end", item.get("local_end", float(item["end"]) - chapter_start_sec)))
+        voice_bounds.append((max(0.0, vs), max(vs, ve)))
+
+    for i, item in enumerate(out):
+        vs, ve = voice_bounds[i]
+        ch_limit = chapter_duration_sec
+
+        # 1. Entry: lead-in clamped >= 0.0
+        sub_start = max(0.0, vs - lead_in)
+        sub_fade_in = fade_in
+
+        # 2. Exit: linger + fade_out (capped at chapter end)
+        default_end = ve + default_tail
+        sub_end = min(ch_limit, default_end)
+        sub_fade_out = fade_out
+
+        # 3. Breathing gap & anti-overlap clamping against next subtitle
+        if i < n - 1:
+            next_vs, _ = voice_bounds[i + 1]
+            next_sub_start = max(0.0, next_vs - lead_in)
+            gap = next_vs - ve
+
+            if gap >= breath_gap:
+                # Let previous subtitle fade out naturally without force-extending;
+                # upper-bound clamp so it never crosses next_sub_start.
+                if sub_end > next_sub_start:
+                    sub_end = min(ch_limit, next_sub_start)
+                    avail_tail = max(0.0, sub_end - ve)
+                    if default_tail > 0.0 and avail_tail < default_tail:
+                        sub_fade_out = fade_out * (avail_tail / default_tail)
+            else:
+                # Short gap (< 0.45s): clamp prev_sub_end at next_sub_start and
+                # proportionally scale fade_out to fit remaining time.
+                if sub_end > next_sub_start:
+                    sub_end = min(ch_limit, next_sub_start)
+                avail_tail = max(0.0, sub_end - ve)
+                if default_tail > 0.0 and avail_tail < default_tail:
+                    sub_fade_out = fade_out * (avail_tail / default_tail)
+        else:
+            # Last subtitle in chapter: cap at chapter end and scale fade_out if clipped
+            if sub_end < default_end:
+                avail_tail = max(0.0, sub_end - ve)
+                if default_tail > 0.0 and avail_tail < default_tail:
+                    sub_fade_out = fade_out * (avail_tail / default_tail)
+
+        # Ensure sub_end >= sub_start and fade_in + fade_out <= duration
+        sub_end = max(sub_start, min(ch_limit, sub_end))
+        dur = max(0.0, sub_end - sub_start)
+        if dur > 0.0 and (sub_fade_in + sub_fade_out) > dur:
+            ratio = dur / (sub_fade_in + sub_fade_out)
+            sub_fade_in *= ratio
+            sub_fade_out *= ratio
+
+        item["local_voice_start"] = round(vs, 3)
+        item["local_voice_end"] = round(ve, 3)
+        item["voice_start"] = round(chapter_start_sec + vs, 3)
+        item["voice_end"] = round(chapter_start_sec + ve, 3)
+        item["local_start"] = round(sub_start, 3)
+        item["local_end"] = round(sub_end, 3)
+        item["start"] = round(chapter_start_sec + item["local_start"], 3)
+        item["end"] = round(chapter_start_sec + item["local_end"], 3)
+        item["fade_in"] = round(sub_fade_in, 3)
+        item["fade_out"] = round(sub_fade_out, 3)
+
+    return out
 
 
 def apply_tail_hold_rules(
     items: list[dict],
     chapter_start_sec: float,
     chapter_duration_sec: float,
-    tail_hold_sec: float = 0.45,
-    hold_gap_sec: float = 0.08,
-    short_gap_threshold_sec: float = 0.60,
-    bridge_gap_sec: float = 0.05,
-    min_exposure_sec: float = 1.80,
+    **kwargs,
 ) -> list[dict]:
-    """Permanent V2 Tail Hold post-processing (prevents abrupt cutoffs & screen flicker).
-
-    Rules applied strictly within chapter boundaries (never spills onto title cards):
-      1. Extend each subtitle end by +0.45s (capped at next_start - 0.08s and chapter end).
-      2. If gap to next subtitle is <= 0.60s, bridge prev_end to next_start - 0.05s.
-      3. Guarantee short subtitles stay visible >= 1.80s (without overlapping next subtitle).
-    """
-    out = [dict(x) for x in items]
-    n = len(out)
-    for i, item in enumerate(out):
-        s = float(item.get("local_start", float(item["start"]) - chapter_start_sec))
-        e = float(item.get("local_end", float(item["end"]) - chapter_start_sec))
-        ch_limit = chapter_duration_sec
-
-        if i < n - 1:
-            next_s = float(out[i + 1].get("local_start", float(out[i + 1]["start"]) - chapter_start_sec))
-            # Rule 1: +0.45s tail hold, capped at next_start - 0.08s
-            max_hold_end = min(ch_limit, next_s - hold_gap_sec)
-            new_e = max(e, min(e + tail_hold_sec, max_hold_end))
-
-            # Rule 3: Minimum 1.80s exposure (capped safely before next subtitle)
-            max_bridge_end = min(ch_limit, next_s - bridge_gap_sec)
-            if new_e - s < min_exposure_sec:
-                new_e = max(new_e, min(s + min_exposure_sec, max_bridge_end))
-
-            # Rule 2: Bridge short gaps <= 0.60s cleanly to next_start - 0.05s
-            gap_to_next = next_s - new_e
-            if 0.0 < gap_to_next <= short_gap_threshold_sec:
-                new_e = max(new_e, max_bridge_end)
-            # Final safety clamp: never cross next_start - bridge_gap_sec
-            new_e = min(new_e, max_bridge_end)
-        else:
-            # Last subtitle in chapter: extend +0.45s and ensure >= 1.80s, capped at chapter end
-            new_e = min(ch_limit, max(e + tail_hold_sec, s + min_exposure_sec))
-
-        new_e = round(max(s + 0.50, min(ch_limit, new_e)), 3)
-        item["local_start"] = round(s, 3)
-        item["local_end"] = new_e
-        item["start"] = round(chapter_start_sec + item["local_start"], 3)
-        item["end"] = round(chapter_start_sec + new_e, 3)
-
-    return out
+    """Backward-compatible alias delegating to apply_subtitle_breathing_rules."""
+    return apply_subtitle_breathing_rules(items, chapter_start_sec, chapter_duration_sec)
 
 
 def align_chapters_dual_script(

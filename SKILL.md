@@ -6,7 +6,7 @@ description: >
   single_essay(5~8분) 및 anthology(10~16분, 작품 간 literary_intertitle 전환) 포맷을 지원하며,
   이중 대본 매핑(Dual-Script Mapping: TTS 발음용/화면 자막용 1:1 매핑),
   2단계 무음 바닥(-40dB) 스냅 절단 + 챕터별 경량 stable-ts 강제 정렬(int8, workers=1, gc.collect),
-  자막 정중앙 정렬 및 최대 2줄 제한(수동 \n 존중), 자막 종료 여운(Tail Hold) 규칙,
+  자막 정중앙 정렬 및 최대 2줄 제한(수동 \n 존중), 넷플릭스 다큐식 자막 호흡 공식(LEAD_IN=0.08/FADE_IN=0.12/LINGER=0.20/FADE_OUT=0.28/BREATH_GAP=0.45),
   5대 자동 품질 검사(Pre-flight Check) 관문을 영구 탑재한다.
   기존 V1의 Pillow AFFINE 카메라 8종, Smart Zoom Guard, 무박스 선형 스크림, 3-Bus 오디오 믹서를 계승하며
   painting-cinema-v1은 일체 수정하지 않고 완전 독립 구동한다.
@@ -24,10 +24,13 @@ description: >
 2. **2단계 굵은 절단 → 정밀 강제 정렬** — `scripts/v2/chapter_cut_v2.py`, `scripts/v2/align_v2.py`
    - **1차 굵은 절단**: 통짜 마스터 오디오의 챕터 경계 주변에서 완전 무음 바닥(`<= -40 dB`)으로 절단 지점을 스냅(Snap)해 1~2분짜리 챕터 WAV로 분할(말꼬리 절단 방지).
    - **2차 정밀 정렬**: 경량 설정(`int8`, `cpu_threads=1`, `num_workers=1`)의 `stable-ts` `model.align()`을 챕터별로 독립 실행해 오차 누적을 0으로 유지. 챕터마다 캐시 저장 및 `gc.collect()` 수행.
-3. **자막 종료 여운 (Tail Hold) 규칙** — `scripts/v2/align_v2.py`
-   - 모든 자막 종료 시각을 `+0.45초` 연장(다음 자막 시작 `-0.08초` 및 챕터/타이틀 카드 직전 제한).
-   - 앞뒤 자막 간 `0.60초` 이하의 짧은 틈은 다음 자막 시작 `-0.05초`까지 연결해 깜빡임 방지.
-   - 짧은 문장도 최소 `1.80초` 이상 노출 보장(겹치지 않는 범위 내).
+3. **넷플릭스 다큐식 자연스러운 자막 호흡 공식 (기본 영구 규칙)** — `scripts/v2/align_v2.py`, `scripts/renderer.py`
+   - 기본 상수: `LEAD_IN = 0.08`, `FADE_IN = 0.12`, `LINGER = 0.20`, `FADE_OUT = 0.28`, `BREATH_GAP = 0.45`
+   - **등장 (선행 + 단단한 페이드인)**: `sub_start = max(0.0, voice_start - 0.08)`, 페이드인 `0.12초`(120ms).
+   - **퇴장 (짧은 여운 + 스르르 페이드아웃)**: `voice_end` 후 `0.20초` 동안 완전 불투명 여운 유지 후 `0.28초`(280ms) 부드럽게 페이드아웃(기본 `sub_end = voice_end + 0.48초`).
+   - **문장 사이 숨 고르기 & 겹침 방지 (`gap = next_voice_start - prev_voice_end`)**:
+     - `gap >= 0.45초`: 이전 자막을 억지로 연장하지 않고 기본 퇴장 공식대로 자연스럽게 사라지게 하여 다음 자막 등장 전까지 화면을 비워둔다(`prev_sub_end <= next_sub_start` 상한 클램핑).
+     - `gap < 0.45초`: `prev_sub_end`를 `next_sub_start`(= `next_voice_start - 0.08초`)로 자동 단축(clamp)하고, 남은 시간에 맞춰 `fade_out` 길이를 비례 축소한다.
 4. **자막 정중앙 정렬 및 최대 2줄 제한**
    - 화면 하단 정중앙 정렬, 명시적 줄바꿈(`\n`) 존중, 최대 **2줄** 제한.
 5. **렌더링 전 5대 자동 품질 검사 (Pre-flight Check)** — `scripts/v2/preflight_v2.py`

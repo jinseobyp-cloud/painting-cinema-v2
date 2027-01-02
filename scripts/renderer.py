@@ -16,6 +16,13 @@ from core_utils import _safe_replace, find_system_serif_font
 
 _WORKER_ART_SOURCES: dict[str, Image.Image] = {}
 
+# Netflix documentary subtitle breathing formula defaults (seconds)
+LEAD_IN = 0.08      # Show subtitle 80ms before voice_start (clamped >= 0.0)
+FADE_IN = 0.12      # 120ms crisp fade-in
+LINGER = 0.20       # 200ms full-opacity linger after voice_end
+FADE_OUT = 0.28     # 280ms smooth fade-out (default end = voice_end + 0.48s)
+BREATH_GAP = 0.45   # Clean empty-screen breathing threshold between sentences
+
 
 def _init_worker(art_paths_str: dict[str, str]) -> None:
     """Pre-load artwork images once per worker process."""
@@ -52,7 +59,14 @@ def _to_relative_subtitles(scene: dict[str, Any], subtitles: list[dict[str, Any]
     for s in subtitles:
         rs = max(0.0, round(float(s["start"]) - scene_start, 4))
         re_ = min(dur, round(float(s["end"]) - scene_start, 4))
-        out.append({"start": rs, "end": re_, "text": str(s["text"])})
+        item: dict[str, Any] = {
+            "start": rs,
+            "end": re_,
+            "text": str(s["text"]),
+            "fade_in": round(float(s.get("fade_in", FADE_IN)), 4),
+            "fade_out": round(float(s.get("fade_out", FADE_OUT)), 4),
+        }
+        out.append(item)
     return out
 
 
@@ -110,8 +124,10 @@ def _render_frame_chunk(args: tuple) -> list[tuple[bytes | None, bytes | None]]:
             for s in rel_subtitles:
                 if float(s["start"]) <= lt <= float(s["end"]):
                     active_sub = str(s["text"])
-                    fade_in_t = min(1.0, (lt - float(s["start"])) / 0.25)
-                    fade_out_t = min(1.0, (float(s["end"]) - lt) / 0.25)
+                    fade_in_sec = max(1e-4, float(s.get("fade_in", FADE_IN)))
+                    fade_out_sec = max(1e-4, float(s.get("fade_out", FADE_OUT)))
+                    fade_in_t = min(1.0, (lt - float(s["start"])) / fade_in_sec)
+                    fade_out_t = min(1.0, (float(s["end"]) - lt) / fade_out_sec)
                     scrim_t = max(0.0, min(fade_in_t, fade_out_t))
                     break
 
