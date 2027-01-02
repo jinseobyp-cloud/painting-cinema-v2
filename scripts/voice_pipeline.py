@@ -10,6 +10,11 @@ from typing import Any
 
 from core_utils import _safe_replace
 
+# Clip trim padding & start fade-in guards (protect initial consonants & final endings)
+CLIP_HEAD_PAD_SEC = 0.05       # Min leading silence trim margin before initial consonant
+CLIP_TAIL_PAD_SEC = 0.15       # Min trailing silence trim margin after final syllable
+CLIP_START_FADE_IN_SEC = 0.01  # Max 10ms fade-in so initial attack is preserved
+
 
 def probe_wav_duration(wav_path: Path | str) -> float:
     """Return exact duration in seconds using wave module (or ffprobe fallback)."""
@@ -29,11 +34,20 @@ def probe_wav_duration(wav_path: Path | str) -> float:
 
 
 def normalize_wav_48k(src: Path | str, dst: Path | str, trim_silence: bool = True) -> Path:
-    """Normalize WAV to 48kHz stereo pcm_s16le, optionally trimming leading/trailing silence."""
+    """Normalize WAV to 48kHz stereo pcm_s16le, safely trimming silence with head>=0.05s / tail>=0.15s padding."""
     src_p, dst_p = Path(src), Path(dst)
     dst_p.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = dst_p.with_suffix(".tmp.wav")
-    af = "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse" if trim_silence else "anull"
+    if trim_silence:
+        af = (
+            f"silenceremove=start_periods=1:start_silence={CLIP_HEAD_PAD_SEC:.2f}:start_threshold=-45dB,"
+            f"areverse,"
+            f"silenceremove=start_periods=1:start_silence={CLIP_TAIL_PAD_SEC:.2f}:start_threshold=-45dB,"
+            f"areverse,"
+            f"afade=t=in:st=0:d={CLIP_START_FADE_IN_SEC:.3f}"
+        )
+    else:
+        af = f"afade=t=in:st=0:d={CLIP_START_FADE_IN_SEC:.3f}"
     cmd = [
         "ffmpeg", "-y", "-nostdin", "-i", str(src_p),
         "-af", af,

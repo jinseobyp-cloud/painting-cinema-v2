@@ -40,6 +40,11 @@ description: >
    - ④ 말속도 이상치 검사 (`1.5 ~ 10.0자/초`)
    - ⑤ 절단면 `0.05초` 무음 확인 (`<= -40 dB`)
    - 1개라도 `FAIL`이면 렌더링을 즉시 차단한다.
+6. **나레이션 어미·첫음 명료도 보강 (다이나믹스 안정화, 기본 영구 규칙)** — `scripts/audio_mixer.py`, `scripts/voice_pipeline.py`
+   - TTS 신규 생성 없이 기존 오디오 트랙 후처리(Bus 1)에만 FFmpeg 필터 적용:
+     `acompressor=threshold=-20dB:ratio=2.5:attack=5:release=120:makeup=2dB,equalizer=f=3000:t=q:w=1.2:g=2`
+   - 클립 무음 트림 여유(padding): 앞쪽 최소 `0.05초` (`CLIP_HEAD_PAD_SEC`), 끝쪽 최소 `0.15초` (`CLIP_TAIL_PAD_SEC`) 확보.
+   - 클립 시작 페이드인: `0.01초`(10ms) 이하(`CLIP_START_FADE_IN_SEC = 0.01`)로 최소화해 첫 자음 어택 보호.
 
 ## 2. 지원 포맷 (`format`)
 - **`single_essay`** (권장 5~8분): 명화 1점의 철학·문학·역사적 서사를 심층 해부하는 단일 에세이.

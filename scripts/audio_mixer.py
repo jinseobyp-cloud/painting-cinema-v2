@@ -7,6 +7,15 @@ from typing import Any
 
 from core_utils import _safe_replace
 
+# Narration clarity & dynamics stabilization (initial consonant & ending protection)
+CLIP_HEAD_PAD_SEC = 0.05       # Min leading silence margin before initial consonant
+CLIP_TAIL_PAD_SEC = 0.15       # Min trailing silence margin after final syllable
+CLIP_START_FADE_IN_SEC = 0.01  # Max 10ms fade-in so initial attack is preserved
+NARRATION_CLARITY_FILTER = (
+    "acompressor=threshold=-20dB:ratio=2.5:attack=5:release=120:makeup=2dB,"
+    "equalizer=f=3000:t=q:w=1.2:g=2"
+)
+
 
 def mix_three_bus_audio(
     project: dict[str, Any],
@@ -44,16 +53,20 @@ def mix_three_bus_audio(
     silence_idx = idx
     idx += 1
 
-    # Bus 1: Voice
+    # Bus 1: Voice (with initial consonant / ending clarity stabilization)
     bus1_labels: list[str] = []
     for vidx, vt in enumerate(voice_tracks):
         inputs.extend(["-i", str(vt["path"])])
         delay_ms = max(0, int(round(float(vt["timeline_offset_sec"]) * 1000.0)))
+        fade_in_sec = min(CLIP_START_FADE_IN_SEC, max(0.0, float(vt.get("fade_in_sec", CLIP_START_FADE_IN_SEC))))
         lbl = f"v{vidx}"
-        chain = f"[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={delay_ms}|{delay_ms}"
-        if is_human:
-            chain += ",highpass=f=80,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=180"
-        chain += f"[{lbl}]"
+        chain = (
+            f"[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"highpass=f=80,{NARRATION_CLARITY_FILTER}"
+        )
+        if fade_in_sec > 0.0:
+            chain += f",afade=t=in:st=0:d={fade_in_sec:.3f}"
+        chain += f",adelay={delay_ms}|{delay_ms}[{lbl}]"
         filters.append(chain)
         bus1_labels.append(f"[{lbl}]")
         idx += 1

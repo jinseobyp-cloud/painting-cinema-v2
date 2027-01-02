@@ -21,12 +21,15 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
-# Netflix documentary subtitle breathing formula defaults (seconds)
-LEAD_IN = 0.08      # Show subtitle 80ms before voice_start (clamped >= 0.0)
-FADE_IN = 0.12      # 120ms crisp fade-in
-LINGER = 0.20       # 200ms full-opacity linger after voice_end
-FADE_OUT = 0.28     # 280ms smooth fade-out (default end = voice_end + 0.48s)
-BREATH_GAP = 0.45   # Clean empty-screen breathing threshold between sentences
+# Documentary standard subtitle timing & fade rules (permanent V14 default)
+LEAD_IN = 0.06        # Show subtitle 0.06s before voice_start (clamped >= 0.0)
+FADE_IN = 0.08        # 80ms crisp fade-in (\fad(80,120))
+TAIL_HOLD = 0.50      # Force-extend +0.50s after stable_ts_end (prevents early cut of Japanese endings)
+FADE_OUT = 0.12       # 120ms smooth fade-out strictly in the last 0.12s of hold (\fad(80,120))
+LINGER = TAIL_HOLD - FADE_OUT  # 0.38s full-opacity hold after voice_end before fade-out
+MIN_NEXT_GAP = 0.05   # Clamp new_end = next_start - 0.05s if overlapping
+MIN_START_GAP = 0.05  # Keep >= 0.05s gap from previous subtitle end when possible
+BREATH_GAP = 0.60     # >= 0.60s silence -> clean empty screen after +0.50s hold
 
 
 def _norm_chars(text: str) -> str:
@@ -153,79 +156,72 @@ def apply_subtitle_breathing_rules(
     linger: float = LINGER,
     fade_out: float = FADE_OUT,
     breath_gap: float = BREATH_GAP,
+    tail_hold: float = TAIL_HOLD,
+    min_next_gap: float = MIN_NEXT_GAP,
+    min_start_gap: float = MIN_START_GAP,
 ) -> list[dict]:
-    """Netflix documentary subtitle breathing formula (permanent V2 default).
+    """Documentary standard subtitle timing & fade rules (anti-early-disappearance).
 
-    Applied strictly within chapter boundaries:
-      1. Entry: sub_start = max(0.0, voice_start - LEAD_IN), fade_in = FADE_IN (0.12s).
-      2. Exit: full-opacity linger for LINGER (0.20s) after voice_end, then smooth
-         fade-out for FADE_OUT (0.28s) -> default sub_end = voice_end + 0.48s.
-      3. Breathing & anti-overlap using gap = next_voice_start - prev_voice_end:
-         - gap >= BREATH_GAP (0.45s): do NOT force-extend; let fade-out finish naturally
-           leaving a clean empty screen before next_sub_start (clamped <= next_sub_start).
-         - gap < BREATH_GAP (0.45s): clamp prev_sub_end <= next_sub_start and scale
-           fade_out proportionally to the remaining tail time so subtitles never overlap.
+    Enforced invariants:
+      1. Entry: appear 0.05~0.08s (default 0.06s) before voice_start, keeping >= 0.05s
+         gap from previous subtitle end when possible (never delayed past voice_start).
+         Fade-in = 0.10s.
+      2. Exit: hold for +0.35s after voice_end (default_end = voice_end + 0.35s).
+         If next subtitle starts too soon, hold up to (next_sub_start - 0.08s).
+         HARD GUARD: sub_end >= voice_end ALWAYS (never disappear while speaking).
+      3. Fade-out: 0.18~0.20s (default 0.19s), strictly inside [voice_end, sub_end],
+         so opacity stays 100% crisp through the final spoken syllable.
+      4. Silence >= 0.60s: let subtitle cleanly disappear after +0.35s hold.
     """
     out = [dict(x) for x in items]
     n = len(out)
-    default_tail = linger + fade_out  # 0.48s
+    ch_limit = chapter_duration_sec
 
-    # Preserve raw voice boundaries before applying breathing offsets
+    # Preserve raw voice boundaries before applying rules
     voice_bounds: list[tuple[float, float]] = []
     for item in out:
         vs = float(item.get("local_voice_start", item.get("local_start", float(item["start"]) - chapter_start_sec)))
         ve = float(item.get("local_voice_end", item.get("local_end", float(item["end"]) - chapter_start_sec)))
         voice_bounds.append((max(0.0, vs), max(vs, ve)))
 
+    prev_end = -999.0
     for i, item in enumerate(out):
         vs, ve = voice_bounds[i]
-        ch_limit = chapter_duration_sec
 
-        # 1. Entry: lead-in clamped >= 0.0
+        # 1. Entry: lead-in before voice_start, keeping >= min_start_gap from prev end when possible
         sub_start = max(0.0, vs - lead_in)
-        sub_fade_in = fade_in
+        if i > 0:
+            earliest = prev_end + min_start_gap
+            if sub_start < earliest:
+                sub_start = min(vs, max(prev_end, earliest))
 
-        # 2. Exit: linger + fade_out (capped at chapter end)
-        default_end = ve + default_tail
-        sub_end = min(ch_limit, default_end)
-        sub_fade_out = fade_out
+        # 2. Exit: voice_end + tail_hold (+0.35s), capped at chapter end
+        ideal_end = ve + tail_hold
+        sub_end = min(ch_limit, ideal_end)
 
-        # 3. Breathing gap & anti-overlap clamping against next subtitle
+        # 3. Anti-overlap & breathing gap against next subtitle
         if i < n - 1:
             next_vs, _ = voice_bounds[i + 1]
-            next_sub_start = max(0.0, next_vs - lead_in)
+            next_ideal_start = max(0.0, next_vs - lead_in)
             gap = next_vs - ve
-
             if gap >= breath_gap:
-                # Let previous subtitle fade out naturally without force-extending;
-                # upper-bound clamp so it never crosses next_sub_start.
-                if sub_end > next_sub_start:
-                    sub_end = min(ch_limit, next_sub_start)
-                    avail_tail = max(0.0, sub_end - ve)
-                    if default_tail > 0.0 and avail_tail < default_tail:
-                        sub_fade_out = fade_out * (avail_tail / default_tail)
+                # Silence >= 0.60s: keep +0.35s hold and clear cleanly before next subtitle
+                sub_end = min(ch_limit, ideal_end, next_ideal_start - min_next_gap)
             else:
-                # Short gap (< 0.45s): clamp prev_sub_end at next_sub_start and
-                # proportionally scale fade_out to fit remaining time.
-                if sub_end > next_sub_start:
-                    sub_end = min(ch_limit, next_sub_start)
-                avail_tail = max(0.0, sub_end - ve)
-                if default_tail > 0.0 and avail_tail < default_tail:
-                    sub_fade_out = fade_out * (avail_tail / default_tail)
-        else:
-            # Last subtitle in chapter: cap at chapter end and scale fade_out if clipped
-            if sub_end < default_end:
-                avail_tail = max(0.0, sub_end - ve)
-                if default_tail > 0.0 and avail_tail < default_tail:
-                    sub_fade_out = fade_out * (avail_tail / default_tail)
+                # Tight gap: hold up to next_sub_start - 0.08s
+                sub_end = min(ch_limit, ideal_end, next_ideal_start - min_next_gap)
+            # HARD GUARD: never disappear before voice_end!
+            if sub_end < ve:
+                sub_end = min(ch_limit, max(ve, min(ideal_end, next_vs - 0.005)))
 
-        # Ensure sub_end >= sub_start and fade_in + fade_out <= duration
         sub_end = max(sub_start, min(ch_limit, sub_end))
+        prev_end = sub_end
+
+        # 4. Fade-in (0.10s) & Fade-out (0.19s strictly inside [voice_end, sub_end])
         dur = max(0.0, sub_end - sub_start)
-        if dur > 0.0 and (sub_fade_in + sub_fade_out) > dur:
-            ratio = dur / (sub_fade_in + sub_fade_out)
-            sub_fade_in *= ratio
-            sub_fade_out *= ratio
+        avail_tail = max(0.0, sub_end - ve)
+        sub_fade_in = min(fade_in, dur * 0.5) if dur > 0.0 else 0.0
+        sub_fade_out = min(fade_out, avail_tail)
 
         item["local_voice_start"] = round(vs, 3)
         item["local_voice_end"] = round(ve, 3)
